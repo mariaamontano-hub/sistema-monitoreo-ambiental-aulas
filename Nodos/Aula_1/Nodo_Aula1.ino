@@ -60,33 +60,34 @@
  *
  ******************************************************************************/
 
+
 #include <heltec_unofficial.h>
 #include <Wire.h>
 #include <BH1750.h>
 #include <Adafruit_SHT31.h>
 #include <driver/i2s.h>
 #include <math.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/semphr.h>
 
 // ================= CONFIGURACION LORA =================
-// Debe coincidir exactamente con la configuracion del gateway.
-#define FRECUENCIA_LORA 915.0   // MHz (banda ISM usada en la region)
-#define ANCHO_BANDA     125.0   // kHz
-#define SPREADING       7       // Spreading Factor (SF7)
-#define CODING_RATE     5       // Coding Rate 4/5
-#define SYNC_WORD       0x12    // Palabra de sincronizacion de la red privada
-#define POTENCIA_TX     14      // dBm
 
-// Identificadores del nodo: UNICO valor que cambia entre Aula 1 y Aula 2.
+#define FRECUENCIA_LORA 915.0
+#define ANCHO_BANDA     125.0
+#define SPREADING       7
+#define CODING_RATE     5
+#define SYNC_WORD       0x12
+#define POTENCIA_TX     14
+
 const char* NODO_ID = "nodo_01";
 const char* AULA_ID = "Aula 1";
 
-// Intervalo entre transmisiones LoRa (ms)
 #define INTERVALO_ENVIO 15000
 unsigned long tUltimoEnvio = 0;
 
-// ================= BUS I2C DE SENSORES (SHT31 + BH1750) =================
-// Se usa un segundo bus I2C (TwoWire(1)) distinto al que usa la placa OLED,
-// para evitar conflictos de direcciones/pines con la libreria heltec_unofficial.
+// ================= BUS I2C =================
+
 #define SDA_SENSORES 41
 #define SCL_SENSORES 42
 
@@ -94,89 +95,83 @@ TwoWire I2C_Sensores = TwoWire(1);
 BH1750 lightMeter;
 Adafruit_SHT31 sht31 = Adafruit_SHT31(&I2C_Sensores);
 
-bool bh_ok = false;   // true si el BH1750 respondio correctamente en el setup
-bool sht_ok = false;  // true si el SHT31 respondio correctamente en el setup
+bool bh_ok = false;
+bool sht_ok = false;
 
-// ================= SENSOR DE CO2 (MH-Z19C, protocolo UART propietario) =================
+// ================= SENSOR CO2 =================
+
 #define CO2_RX 6
 #define CO2_TX 7
 
 HardwareSerial CO2Serial(1);
 
-// Comando de lectura "Read CO2 concentration" segun el datasheet del MH-Z19C.
-// El ultimo byte (0x79) es el checksum fijo para este comando en particular.
 byte cmdCO2[9] = {
   0xFF, 0x01, 0x86,
   0x00, 0x00, 0x00,
   0x00, 0x00, 0x79
 };
 
-// ================= SENSOR DE PRESENCIA (PIR HC-SR501) =================
+// ================= SENSOR PIR =================
+
 #define PIR_PIN 4
-#define TIEMPO_RETENCION 8000       // ms que se mantiene "movimiento=true" tras la ultima deteccion
-#define TIEMPO_CONFIRMACION 300     // ms que la senal debe mantenerse HIGH para confirmar el evento (evita falsos positivos)
+#define TIEMPO_RETENCION 8000
+#define TIEMPO_CONFIRMACION 300
 
 bool estadoMovimiento = false;
 unsigned long ultimoMovimiento = 0;
 unsigned long inicioDeteccion = 0;
 bool detectando = false;
 
-// ================= MICROFONO DIGITAL (INMP441, I2S) =================
-#define I2S_SCK_PIN      47
-#define I2S_WS_PIN       48
-#define I2S_SD_PIN        5
-#define I2S_PORT         I2S_NUM_0
+// ================= MICROFONO INMP441 =================
 
-#define SAMPLE_RATE      16000
-#define BUFFER_SAMPLES   2048
+#define I2S_SCK_PIN 47
+#define I2S_WS_PIN  48
+#define I2S_SD_PIN  5
+#define I2S_PORT I2S_NUM_0
 
-#define BIT_SHIFT        8          // El INMP441 entrega 24 bits utiles alineados a la izquierda en una palabra de 32 bits
-#define FULL_SCALE       8388608.0f // 2^23, valor de referencia para normalizar la muestra de 24 bits
+#define SAMPLE_RATE 16000
+#define BUFFER_SAMPLES 2048
 
-// Constantes de calibracion del nivel sonoro (ajustadas de forma empirica
-// comparando contra un sonometro de referencia durante las pruebas de campo).
-#define DB_OFFSET        82.0f
-#define CALIBRACION_DB   0.0f
-#define SENSIBILIDAD_DB  14.0f
+#define BIT_SHIFT 8
+#define FULL_SCALE 8388608.0f
 
-#define NOISE_FLOOR      30.0f  // Piso de ruido del ambiente/sensor: nunca se reporta un valor menor a este
-#define FILTRO_N         4      // Cantidad de muestras para la media movil (suaviza variaciones instantaneas)
+// Se conservan los valores de correccion originales.
+// Deben validarse mediante calibracion con un sonometro.
+#define DB_OFFSET 82.0f
+#define CALIBRACION_DB 0.0f
+#define SENSIBILIDAD_DB 14.0f
 
-// "Retencion tipo peak-hold": el valor mostrado sube de inmediato ante un pico
-// de ruido, pero baja lentamente, para que picos breves (ej. una silla) sigan
-// siendo visibles unos segundos en vez de desaparecer al instante.
-#define TIEMPO_RETENCION_RUIDO 3000
-#define CAIDA_RUIDO_DB         0.6f
+#define NOISE_FLOOR 30.0f
 
 int32_t sBuffer[BUFFER_SAMPLES];
 
-float historial[FILTRO_N] = {0};
-uint8_t filtro_idx = 0;
-bool filtro_lleno = false;
+double sumaEnergiaRuido = 0.0;
+uint64_t totalMuestrasRuido = 0;
 
-float ruidoRetenido = NOISE_FLOOR;
-unsigned long tUltimoPicoRuido = 0;
+SemaphoreHandle_t mutexRuido = NULL;
+
+float ruidoDB = NOISE_FLOOR;
 
 bool i2s_ok = false;
 bool lora_ok = false;
 
-// ================= VARIABLES DE LECTURA ACTUAL =================
+// ================= VARIABLES DE LECTURA =================
+
 float temperatura = NAN;
 float humedad = NAN;
-float lux = -1.0;
-float ruidoDB = 30.0;
+float lux = -1.0f;
+
 int co2ppm = -1;
 bool movimiento = false;
 
-// ================= CLASIFICACION DE VARIABLES (para el OLED y logs locales) =================
-// Los rangos se basan en las normas ASHRAE 55 (confort termico) y ASHRAE 62.1
-// (calidad de aire interior) descritas en la tesis. La clasificacion final que
-// se muestra en el dashboard se recalcula tambien en el backend Django.
+// ================= CLASIFICACION =================
 
 String estadoTemperatura(float t) {
   if (isnan(t)) return "SIN_DATO";
   if (t >= 20 && t <= 26) return "NORMAL";
-  if ((t >= 18 && t < 20) || (t > 26 && t <= 28)) return "ADVERTENCIA";
+  if ((t >= 18 && t < 20) || (t > 26 && t <= 28)) {
+    return "ADVERTENCIA";
+  }
   return "CRITICO";
 }
 
@@ -196,19 +191,17 @@ String estadoRuido(float db) {
 String estadoLux(float l) {
   if (l < 0) return "SIN_DATO";
   if (l >= 300 && l <= 500) return "NORMAL";
-  if ((l >= 200 && l < 300) || (l > 500 && l <= 750)) return "ADVERTENCIA";
+  if ((l >= 200 && l < 300) || (l > 500 && l <= 750)) {
+    return "ADVERTENCIA";
+  }
   return "CRITICO";
 }
 
-// ================= LECTURA DE CO2 (MH-Z19C) =================
-// Envia el comando de lectura y espera la respuesta de 9 bytes por UART.
-// Devuelve -1 si hubo timeout, -2 si la respuesta no tiene el encabezado
-// esperado, o el valor en ppm si la lectura fue valida.
+// ================= LECTURA CO2 =================
+
 int leerCO2() {
   byte response[9];
 
-  // Limpia el buffer de entrada antes de enviar el comando, para no leer
-  // bytes sobrantes de una transaccion anterior.
   while (CO2Serial.available()) {
     CO2Serial.read();
   }
@@ -227,16 +220,29 @@ int leerCO2() {
   }
 
   if (i != 9) return -1;
-  if (response[0] != 0xFF || response[1] != 0x86) return -2;
+
+  if (response[0] != 0xFF || response[1] != 0x86) {
+    return -2;
+  }
+
+  int checksum = 0;
+  for (int j = 1; j < 8; j++) {
+    checksum += response[j];
+  }
+
+  checksum = 0xFF - (checksum & 0xFF) + 1;
+
+  if ((byte)checksum != response[8]) {
+    return -3;
+  }
 
   int ppm = response[2] * 256 + response[3];
+
   return ppm;
 }
 
-// ================= LECTURA DE PRESENCIA (PIR) =================
-// Aplica un tiempo de confirmacion (evita falsos positivos por ruido electrico)
-// y un tiempo de retencion (mantiene "movimiento=true" un rato tras el ultimo
-// evento, para no reportar presencia intermitente cuando alguien esta quieto).
+// ================= LECTURA PIR =================
+
 bool leerPIR() {
   bool lectura = digitalRead(PIR_PIN);
 
@@ -258,7 +264,8 @@ bool leerPIR() {
     detectando = false;
   }
 
-  if (estadoMovimiento && millis() - ultimoMovimiento > TIEMPO_RETENCION) {
+  if (estadoMovimiento &&
+      millis() - ultimoMovimiento > TIEMPO_RETENCION) {
     estadoMovimiento = false;
     Serial.println("Sin movimiento");
   }
@@ -266,7 +273,8 @@ bool leerPIR() {
   return estadoMovimiento;
 }
 
-// ================= CONFIGURACION DEL BUS I2S (INMP441) =================
+// ================= CONFIGURACION I2S =================
+
 bool iniciarI2S() {
   const i2s_config_t cfg = {
     .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX),
@@ -282,7 +290,9 @@ bool iniciarI2S() {
     .fixed_mclk = 0
   };
 
-  if (i2s_driver_install(I2S_PORT, &cfg, 0, NULL) != ESP_OK) return false;
+  if (i2s_driver_install(I2S_PORT, &cfg, 0, NULL) != ESP_OK) {
+    return false;
+  }
 
   const i2s_pin_config_t pins = {
     .bck_io_num = I2S_SCK_PIN,
@@ -291,108 +301,129 @@ bool iniciarI2S() {
     .data_in_num = I2S_SD_PIN
   };
 
-  if (i2s_set_pin(I2S_PORT, &pins) != ESP_OK) return false;
+  if (i2s_set_pin(I2S_PORT, &pins) != ESP_OK) {
+    return false;
+  }
 
   i2s_zero_dma_buffer(I2S_PORT);
+
   return true;
 }
 
-// Calcula el nivel sonoro en dB a partir de un bloque de muestras del INMP441:
-// 1) Lee un buffer de audio crudo (24 bits utiles dentro de una palabra de 32).
-// 2) Calcula el RMS (valor eficaz) de las muestras.
-// 3) Convierte el RMS a decibeles con la formula estandar 20*log10(rms/full_scale)
-//    y aplica el offset/calibracion definidos arriba.
-float calcularDB() {
-  size_t bytes_leidos = 0;
+// ================= TAREA DE CAPTURA DE AUDIO =================
 
-  esp_err_t r = i2s_read(
-    I2S_PORT,
-    sBuffer,
-    sizeof(sBuffer),
-    &bytes_leidos,
-    pdMS_TO_TICKS(300)
-  );
+// Esta tarea captura audio continuamente, independientemente
+// de las lecturas de los demas sensores.
 
-  if (r != ESP_OK || bytes_leidos == 0) return -1.0f;
+void tareaCapturaRuido(void* parameter) {
+  while (true) {
+    size_t bytes_leidos = 0;
 
-  int n = bytes_leidos / sizeof(int32_t);
-  if (n <= 0) return -1.0f;
+    esp_err_t resultado = i2s_read(
+      I2S_PORT,
+      sBuffer,
+      sizeof(sBuffer),
+      &bytes_leidos,
+      pdMS_TO_TICKS(300)
+    );
 
-  double suma = 0.0;
+    if (resultado == ESP_OK &&
+        bytes_leidos >= sizeof(int32_t)) {
 
-  for (int i = 0; i < n; i++) {
-    int32_t muestra = sBuffer[i] >> BIT_SHIFT;
-    suma += muestra;
-  }
+      int n = bytes_leidos / sizeof(int32_t);
 
-  double media = suma / n;
-  double suma_cuadrados = 0.0;
+      double suma = 0.0;
 
-  for (int i = 0; i < n; i++) {
-    int32_t muestra = sBuffer[i] >> BIT_SHIFT;
-    double centrada = muestra - media;
-    suma_cuadrados += centrada * centrada;
-  }
+      // Primera pasada: calcular la media del bloque.
+      for (int i = 0; i < n; i++) {
+        int32_t muestra = sBuffer[i] >> BIT_SHIFT;
+        suma += muestra;
+      }
 
-  double rms = sqrt(suma_cuadrados / n);
+      double media = suma / n;
 
-  if (rms < 1.0f) return NOISE_FLOOR;
+      // Segunda pasada: calcular energia de la señal sin DC.
+      double energiaBloque = 0.0;
 
-  float db = 20.0f * log10f((float)rms / FULL_SCALE)
-             + DB_OFFSET
-             + CALIBRACION_DB
-             + SENSIBILIDAD_DB;
+      for (int i = 0; i < n; i++) {
+        int32_t muestra = sBuffer[i] >> BIT_SHIFT;
+        double centrada = muestra - media;
 
-  if (db < NOISE_FLOOR) db = NOISE_FLOOR;
-  if (db > 120.0f) db = 120.0f;
+        energiaBloque += centrada * centrada;
+      }
 
-  return db;
-}
+      // Acumular energia y numero de muestras de forma segura.
+      if (mutexRuido != NULL) {
+        if (xSemaphoreTake(mutexRuido, portMAX_DELAY) == pdTRUE) {
+          sumaEnergiaRuido += energiaBloque;
+          totalMuestrasRuido += n;
 
-// Media movil simple sobre las ultimas FILTRO_N lecturas de dB, para suavizar
-// variaciones bruscas entre muestras consecutivas.
-float mediaMovil(float valor) {
-  historial[filtro_idx] = valor;
-  filtro_idx = (filtro_idx + 1) % FILTRO_N;
+          xSemaphoreGive(mutexRuido);
+        }
+      }
 
-  if (filtro_idx == 0) filtro_lleno = true;
-
-  int n = filtro_lleno ? FILTRO_N : filtro_idx;
-  if (n <= 0) return valor;
-
-  float suma = 0.0f;
-
-  for (int i = 0; i < n; i++) {
-    suma += historial[i];
-  }
-
-  return suma / n;
-}
-
-// Logica de "peak-hold": mantiene el pico mas alto reciente y lo deja caer
-// gradualmente, para que el valor reportado no oculte picos breves de ruido.
-float retenerRuido(float db_filtrado) {
-  if (db_filtrado > ruidoRetenido) {
-    ruidoRetenido = db_filtrado;
-    tUltimoPicoRuido = millis();
-  }
-
-  if (millis() - tUltimoPicoRuido > TIEMPO_RETENCION_RUIDO) {
-    ruidoRetenido -= CAIDA_RUIDO_DB;
-
-    if (ruidoRetenido < db_filtrado) {
-      ruidoRetenido = db_filtrado;
-    }
-
-    if (ruidoRetenido < NOISE_FLOOR) {
-      ruidoRetenido = NOISE_FLOOR;
+    } else {
+      vTaskDelay(pdMS_TO_TICKS(10));
     }
   }
-
-  return ruidoRetenido;
 }
 
-// ================= INICIALIZACION DEL MODULO LORA =================
+// ================= CALCULO ENERGETICO CADA 15 SEGUNDOS =================
+
+void actualizarRuidoVentana() {
+  double energia;
+  uint64_t muestras;
+
+  if (mutexRuido == NULL) return;
+
+  // Copiar y reiniciar los acumuladores.
+  if (xSemaphoreTake(mutexRuido, portMAX_DELAY) == pdTRUE) {
+    energia = sumaEnergiaRuido;
+    muestras = totalMuestrasRuido;
+
+    sumaEnergiaRuido = 0.0;
+    totalMuestrasRuido = 0;
+
+    xSemaphoreGive(mutexRuido);
+  } else {
+    return;
+  }
+
+  if (muestras == 0) {
+    Serial.println("[INMP441] No hay muestras disponibles");
+    return;
+  }
+
+  double rms = sqrt(energia / (double)muestras);
+
+  Serial.print("[INMP441] Muestras acumuladas: ");
+  Serial.println((unsigned long)muestras);
+
+  Serial.print("[INMP441] RMS de la ventana: ");
+  Serial.println(rms, 2);
+
+  if (rms < 1.0) {
+    ruidoDB = NOISE_FLOOR;
+  } else {
+    float db = 20.0f * log10f((float)rms / FULL_SCALE)
+               + DB_OFFSET
+               + CALIBRACION_DB
+               + SENSIBILIDAD_DB;
+
+    if (db < NOISE_FLOOR) {
+      db = NOISE_FLOOR;
+    }
+
+    ruidoDB = db;
+  }
+
+  Serial.print("[INMP441] Nivel sonoro estimado: ");
+  Serial.print(ruidoDB, 2);
+  Serial.println(" dB");
+}
+
+// ================= INICIALIZACION LORA =================
+
 void iniciarLoRa() {
   int state = radio.begin();
 
@@ -421,15 +452,15 @@ void iniciarLoRa() {
   Serial.println("SyncWord: 0x12");
 }
 
-// Arma el paquete JSON que se transmite por LoRa. Los valores invalidos/no
-// disponibles se codifican como -99 (temperatura/humedad) o -1 (iluminacion),
-// para que el backend pueda distinguir "sensor sin dato" de una lectura real.
+// ================= CREACION JSON =================
+
 String crearJSON() {
   float tEnv = isnan(temperatura) ? -99.0f : temperatura;
   float hEnv = isnan(humedad) ? -99.0f : humedad;
   float lEnv = lux < 0 ? -1.0f : lux;
 
   String json = "{";
+
   json += "\"nodo\":\"" + String(NODO_ID) + "\",";
   json += "\"aula\":\"" + String(AULA_ID) + "\",";
   json += "\"temperatura\":" + String(tEnv, 2) + ",";
@@ -438,10 +469,13 @@ String crearJSON() {
   json += "\"iluminacion\":" + String(lEnv, 1) + ",";
   json += "\"ruido\":" + String(ruidoDB, 1) + ",";
   json += "\"movimiento\":" + String(movimiento ? "true" : "false");
+
   json += "}";
 
   return json;
 }
+
+// ================= ENVIO LORA =================
 
 void enviarLoRa() {
   if (!lora_ok) {
@@ -463,27 +497,32 @@ void enviarLoRa() {
   }
 }
 
-// ================= PANTALLA OLED LOCAL =================
-// Muestra las ultimas lecturas directamente en el nodo, util para verificar
-// en campo que los sensores estan funcionando sin depender del dashboard.
+// ================= PANTALLA OLED =================
+
 void actualizarOLED() {
   display.clear();
   display.setFont(ArialMT_Plain_10);
 
   display.drawString(0, 0, "CO2: " + String(co2ppm) + " ppm");
 
-  String strT = isnan(temperatura) ? "T:--" : "T:" + String(temperatura, 1) + "C";
-  String strH = isnan(humedad) ? "H:--" : "H:" + String(humedad, 0) + "%";
+  String strT = isnan(temperatura)
+                ? "T:--"
+                : "T:" + String(temperatura, 1) + "C";
+
+  String strH = isnan(humedad)
+                ? "H:--"
+                : "H:" + String(humedad, 0) + "%";
 
   display.drawString(0, 12, strT + "  " + strH);
   display.drawString(0, 24, "Lux: " + String(lux, 0) + " lx");
-  display.drawString(0, 36, "Ruido: " + String(ruidoDB, 1) + " dB");
+  display.drawString(0, 36, "Ruido est.: " + String(ruidoDB, 1) + " dB");
   display.drawString(0, 48, "Mov: " + String(movimiento ? "SI" : "NO"));
 
   display.display();
 }
 
 // ================= SETUP =================
+
 void setup() {
   heltec_setup();
   heltec_ve(true);
@@ -508,8 +547,6 @@ void setup() {
 
   sht_ok = sht31.begin(0x44);
 
-  // El BH1750 puede responder en 0x23 o 0x5C segun el estado del pin ADDR;
-  // se intenta primero la direccion por defecto y, si falla, la alternativa.
   bh_ok = lightMeter.begin(
     BH1750::CONTINUOUS_HIGH_RES_MODE,
     0x23,
@@ -527,12 +564,38 @@ void setup() {
   Serial.println(sht_ok ? "SHT31 detectado" : "ERROR SHT31");
   Serial.println(bh_ok ? "BH1750 detectado" : "ERROR BH1750");
 
+  // Inicializar microfono.
   i2s_ok = iniciarI2S();
 
   if (i2s_ok) {
-    i2s_start(I2S_PORT);
-    Serial.println("INMP441 iniciado correctamente.");
-    Serial.println("Pines: SCK=47, WS=48, SD=5, L/R=GND");
+    mutexRuido = xSemaphoreCreateMutex();
+
+    if (mutexRuido != NULL) {
+      i2s_start(I2S_PORT);
+
+      BaseType_t tareaCreada = xTaskCreate(
+        tareaCapturaRuido,
+        "CapturaRuido",
+        6144,
+        NULL,
+        2,
+        NULL
+      );
+
+      if (tareaCreada == pdPASS) {
+        Serial.println("INMP441 iniciado correctamente.");
+        Serial.println("Captura de audio continua activada.");
+        Serial.println("Pines: SCK=47, WS=48, SD=5, L/R=GND");
+      } else {
+        i2s_ok = false;
+        Serial.println("ERROR creando tarea de captura de audio.");
+      }
+
+    } else {
+      i2s_ok = false;
+      Serial.println("ERROR creando mutex del microfono.");
+    }
+
   } else {
     Serial.println("ERROR: No se pudo inicializar INMP441.");
   }
@@ -545,21 +608,26 @@ void setup() {
   display.display();
 
   delay(2000);
+
+  tUltimoEnvio = millis();
 }
 
 // ================= LOOP =================
+
 void loop() {
   heltec_loop();
 
-  // El MH-Z19C ocasionalmente entrega valores fuera de rango fisico posible;
-  // se descartan y se conserva la ultima lectura valida.
+  // Lectura CO2.
   int lecturaCO2 = leerCO2();
+
   if (lecturaCO2 >= 350 && lecturaCO2 <= 5000) {
     co2ppm = lecturaCO2;
   }
 
+  // Lectura PIR.
   movimiento = leerPIR();
 
+  // Lectura temperatura y humedad.
   if (sht_ok) {
     float t = sht31.readTemperature();
     float h = sht31.readHumidity();
@@ -568,29 +636,23 @@ void loop() {
     if (!isnan(h)) humedad = h;
   }
 
+  // Lectura iluminacion.
   if (bh_ok) {
     float lecturaLux = lightMeter.readLightLevel();
+
     if (lecturaLux >= 0) {
       lux = lecturaLux;
     }
   }
 
-  if (i2s_ok) {
-    float db_raw = calcularDB();
-
-    if (db_raw >= 0) {
-      float db_filtrado = mediaMovil(db_raw);
-      ruidoDB = retenerRuido(db_filtrado);
-    }
-  }
-
-  // Muestra un resumen por consola cada 5 segundos (solo para depuracion via USB).
+  // Resumen por consola cada 5 segundos.
   static unsigned long tSerial = 0;
 
   if (millis() - tSerial >= 5000) {
     tSerial = millis();
 
     Serial.println("-------------");
+
     Serial.print("Temperatura: ");
     Serial.print(temperatura);
     Serial.print(" C | ");
@@ -610,7 +672,7 @@ void loop() {
     Serial.print(" lx | ");
     Serial.println(estadoLux(lux));
 
-    Serial.print("Ruido: ");
+    Serial.print("Ruido estimado: ");
     Serial.print(ruidoDB);
     Serial.print(" dB | ");
     Serial.println(estadoRuido(ruidoDB));
@@ -621,11 +683,18 @@ void loop() {
 
   actualizarOLED();
 
-  // Envio por LoRa solo cada INTERVALO_ENVIO ms, para no saturar el canal
-  // y ahorrar energia (el resto del tiempo se sigue muestreando localmente).
+  // Actualizar ruido y transmitir cada 15 segundos.
   if (millis() - tUltimoEnvio >= INTERVALO_ENVIO) {
     tUltimoEnvio = millis();
+
+    // Calcular el nivel sonoro de la ventana terminada.
+    actualizarRuidoVentana();
+
+    // Enviar el JSON con la nueva medicion.
     enviarLoRa();
+
+    // Actualizar OLED con el nuevo valor de ruido.
+    actualizarOLED();
   }
 
   delay(50);
